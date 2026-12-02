@@ -13,7 +13,7 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
-from app.auth.deps import Principal, optional_principal, require_principal
+from app.auth.deps import Principal, require_principal
 from app.config import settings
 from app.db.base import get_db
 from app.db.models import Approval, GateRun, Repository, utcnow

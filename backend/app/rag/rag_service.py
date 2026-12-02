@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass, asdict
@@ -113,7 +112,6 @@ class LocalRAG:
         if not self.chunks or not self._try_load_model():
             self._embeddings = None
             return
-        import numpy as np
         self._embeddings = self._model.encode(
             [c.text for c in self.chunks],
             normalize_embeddings=True,
@@ -147,7 +145,6 @@ class LocalRAG:
         k = top_k or self.top_k
         scores: list[tuple[float, int]] = []
         if self._embeddings is not None and self._model is not None:
-            import numpy as np
             q = self._model.encode([query], normalize_embeddings=True, show_progress_bar=False).astype("float32")[0]
             semantic = self._embeddings @ q
             for i, score in enumerate(semantic.tolist()):

@@ -30,7 +30,7 @@ from app.integrations.google_cloud_build_webhooks import router as gcp_webhook_r
 from app.integrations.aws_webhooks import router as aws_webhook_router, process_aws_event
 from app.observability.telemetry import setup_telemetry, status as telemetry_status
 from app.services.job_queue import job_queue
-from app.security.crypto import csrf_token, verify_csrf_token
+from app.security.crypto import verify_csrf_token
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),

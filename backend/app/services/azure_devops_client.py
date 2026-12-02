@@ -9,8 +9,6 @@ from __future__ import annotations
 import base64
 import difflib
 import logging
-import os
-import re
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote

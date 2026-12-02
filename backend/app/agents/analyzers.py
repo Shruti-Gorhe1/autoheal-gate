@@ -314,7 +314,6 @@ def analyze_root_cause(
 
     summary: str
     confidence = float(triage.get("confidence", 0.3))
-    hypotheses: list[dict[str, Any]] = []
 
     if triage.get("structured"):
         confidence = max(confidence, 0.9)
