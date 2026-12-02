@@ -12,10 +12,21 @@ import {
   Mail,
   Building2,
   Cloud,
+  LayoutDashboard,
+  PackageCheck,
 } from 'lucide-react';
 import './styles.css';
 import { api } from './api.js';
-import { Dashboard, RunDetail, Repositories, Settings, Demo, SystemStatus } from './pages.jsx';
+import {
+  Dashboard,
+  Runs,
+  Approvals,
+  RunDetail,
+  Repositories,
+  Settings,
+  Demo,
+  SystemStatus,
+} from './pages.jsx';
 
 // A tiny hash router. The dashboard has five screens; a routing library
 // would be pure overhead here.
@@ -78,10 +89,12 @@ function LoginScreen({ providers }) {
 }
 
 const NAV_ITEMS = [
-  { path: '/', label: 'Runs', icon: LayoutList },
+  { path: '/', label: 'Overview', icon: LayoutDashboard },
+  { path: '/runs', label: 'Gate Runs', icon: LayoutList },
   { path: '/repositories', label: 'Repositories', icon: GitBranch },
-  { path: '/demo', label: 'Try the gate', icon: FlaskConical },
-  { path: '/settings', label: 'API keys', icon: Key },
+  { path: '/approvals', label: 'Approvals', icon: PackageCheck },
+  { path: '/demo', label: 'Gate Simulator', icon: FlaskConical },
+  { path: '/settings', label: 'Credentials', icon: Key },
   { path: '/system', label: 'System', icon: Activity },
 ];
 
@@ -162,6 +175,10 @@ function App() {
   let page;
   if (route === '/' || route === '') {
     page = <Dashboard navigate={navigate} />;
+  } else if (route === '/runs') {
+    page = <Runs navigate={navigate} />;
+  } else if (route === '/approvals') {
+    page = <Approvals navigate={navigate} />;
   } else if (route.startsWith('/runs/')) {
     page = <RunDetail runId={route.slice('/runs/'.length)} navigate={navigate} />;
   } else if (route === '/repositories') {

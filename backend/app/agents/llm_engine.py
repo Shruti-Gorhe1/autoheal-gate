@@ -68,6 +68,8 @@ class LLMEngine:
         self.base_url = settings.ollama_base_url.rstrip("/")
         self.timeout = settings.llm_timeout_seconds
         self._available: bool | None = None
+        self._server_reachable: bool | None = None
+        self._last_error: str | None = None
 
     # ------------------------------------------------------------ liveness
 
@@ -77,17 +79,38 @@ class LLMEngine:
             return self._available
         if self.provider != "ollama":
             self._available = False
+            self._server_reachable = False
+            self._last_error = f"Unsupported provider: {self.provider}"
             return False
         try:
             response = httpx.get(f"{self.base_url}/api/tags", timeout=3.0)
+            if response.status_code != 200:
+                self._available = False
+                self._server_reachable = False
+                self._last_error = f"Ollama returned HTTP {response.status_code}"
+                return False
+            self._server_reachable = True
             tags = response.json().get("models", [])
-            names = {str(m.get("name", "")).split(":")[0] for m in tags}
-            self._available = response.status_code == 200 and (
-                not names or self.model.split(":")[0] in names or True
-            )
+            names = {
+                str(model.get("name", "")).split(":")[0]
+                for model in tags
+                if isinstance(model, dict)
+            }
+            configured_name = self.model.split(":")[0]
+            self._available = bool(names) and configured_name in names
+            if not self._available:
+                self._last_error = f"Model is not installed: {self.model}"
+                logger.info(
+                    "Ollama is reachable but model %s is not installed.",
+                    self.model,
+                )
+            else:
+                self._last_error = None
         except Exception as exc:
             logger.info("Ollama is not reachable at %s (%s).", self.base_url, exc)
             self._available = False
+            self._server_reachable = False
+            self._last_error = str(exc)
         return self._available
 
     # ------------------------------------------------------------ generate
@@ -238,7 +261,9 @@ FILES BELOW:
             "provider": self.provider,
             "model": self.model,
             "base_url": self.base_url,
-            "reachable": self.available(),
+            "reachable": bool(self._server_reachable if self._server_reachable is not None else self.available()),
+            "model_available": self.available(),
+            "last_error": self._last_error,
             "adk_installed": _adk_installed(),
         }
 

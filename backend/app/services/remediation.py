@@ -121,16 +121,103 @@ def _run_step(
                 timeout=timeout,
             )
         else:
-            result = subprocess.run(
-                command,
-                cwd=str(workspace),
-                shell=True,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            parts = shlex.split(command, posix=False)
+            executable = parts[0].strip('"') if parts else ""
+            executable_name = Path(executable).name.lower()
+
+            if executable_name == "exit":
+                code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+                result = subprocess.CompletedProcess(
+                    args=[executable, *parts[1:]],
+                    returncode=code,
+                    stdout="",
+                    stderr="",
+                )
+            elif executable_name == "echo":
+                if len(parts) >= 3 and parts[-2] in {">", ">>"}:
+                    text = " ".join(parts[1:-2]) + ("\n" if parts[-2] == ">" else "")
+                    append = parts[-2] == ">>"
+                    target = (workspace / parts[-1].strip('"')).resolve()
+                    try:
+                        target.relative_to(workspace.resolve())
+                    except ValueError:
+                        return False, -1, "", "The setup command attempted to write outside the workspace.", None
+                    if append:
+                        with target.open("a", encoding="utf-8") as handle:
+                            handle.write(text)
+                    else:
+                        target.write_text(text, encoding="utf-8")
+                    result = subprocess.CompletedProcess(
+                        args=parts,
+                        returncode=0,
+                        stdout="",
+                        stderr="",
+                    )
+                else:
+                    result = subprocess.CompletedProcess(
+                        args=parts,
+                        returncode=0,
+                        stdout=" ".join(parts[1:]),
+                        stderr="",
+                    )
+            else:
+                result = subprocess.run(
+                    parts,
+                    cwd=str(workspace),
+                    shell=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
 
         return result.returncode == 0, result.returncode, result.stdout, result.stderr, None
+    except subprocess.TimeoutExpired as exc:
+        return False, -1, exc.stdout or "", exc.stderr or "", f"exceeded {timeout} seconds"
+
+
+def _run_docker_step(
+    command: str, workspace: Path, timeout: int, allow_network: bool = False
+) -> tuple[bool, int, str, str, str | None]:
+    """Run an allowlisted validation command in a disposable Docker container."""
+    allowed, reason = validate_execution_command(command)
+    if not allowed:
+        return False, -1, "", reason or "Command blocked by security policy.", None
+
+    python_match = re.match(r"^(?:python(?:\.exe)?|py)\s+(.+)$", command.strip(), re.IGNORECASE)
+    pytest_match = re.match(r"^pytest(?:\.exe)?(?:\s+(.*))?$", command.strip(), re.IGNORECASE)
+    if python_match:
+        args = shlex.split(python_match.group(1), posix=False)
+        entrypoint = ["python", *args]
+    elif pytest_match:
+        args = shlex.split(pytest_match.group(1), posix=False) if pytest_match.group(1) else []
+        entrypoint = ["pytest", *args]
+    else:
+        parts = shlex.split(command, posix=False)
+        if not parts:
+            return True, 0, "", "", None
+        entrypoint = [Path(parts[0].strip('"')).name.lower(), *parts[1:]]
+
+    docker_args = [
+        "docker", "run", "--rm",
+        "--network", "bridge" if allow_network else "none",
+        "--memory", settings.validation_container_memory,
+        "--cpus", settings.validation_container_cpus,
+        "-v", f"{workspace.resolve()}:/workspace",
+        "-w", "/workspace",
+        settings.validation_container_image,
+        *entrypoint,
+    ]
+    try:
+        result = subprocess.run(
+            docker_args,
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        return result.returncode == 0, result.returncode, result.stdout, result.stderr, None
+    except FileNotFoundError:
+        return False, -1, "", "Docker is not available for container validation.", None
     except subprocess.TimeoutExpired as exc:
         return False, -1, exc.stdout or "", exc.stderr or "", f"exceeded {timeout} seconds"
 
@@ -194,9 +281,14 @@ def validate_patch(
             }
 
         if setup_command:
-            setup_ok, setup_exit, setup_out, setup_err, setup_timeout = _run_step(
-                setup_command, workspace, limit
-            )
+            if settings.validation_mode.lower() == "docker":
+                setup_ok, setup_exit, setup_out, setup_err, setup_timeout = _run_docker_step(
+                    setup_command, workspace, limit, allow_network=True
+                )
+            else:
+                setup_ok, setup_exit, setup_out, setup_err, setup_timeout = _run_step(
+                    setup_command, workspace, limit
+                )
             if not setup_ok:
                 reason = (
                     f"The setup command {setup_timeout}."
@@ -216,7 +308,12 @@ def validate_patch(
                     "changed_files": changed_files_in_patch(patch),
                 }
 
-        passed, exit_code, stdout, stderr, test_timeout = _run_step(command, workspace, limit)
+        if settings.validation_mode.lower() == "docker":
+            passed, exit_code, stdout, stderr, test_timeout = _run_docker_step(
+                command, workspace, limit, allow_network=False
+            )
+        else:
+            passed, exit_code, stdout, stderr, test_timeout = _run_step(command, workspace, limit)
         reason = (
             f"The test command {test_timeout}."
             if test_timeout

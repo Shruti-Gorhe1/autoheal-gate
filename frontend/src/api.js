@@ -15,10 +15,20 @@ class ApiError extends Error {
 }
 
 async function request(path, options = {}) {
+  let csrfToken = null;
+  if (["POST", "PUT", "PATCH", "DELETE"].includes((options.method || "GET").toUpperCase())) {
+    try {
+      const csrf = await request('/api/auth/csrf');
+      csrfToken = csrf.body.csrf_token;
+    } catch (_) {
+      csrfToken = null;
+    }
+  }
   const response = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
+      ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
       ...(options.headers || {}),
     },
     ...options,

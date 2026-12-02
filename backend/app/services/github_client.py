@@ -110,7 +110,42 @@ def download_repository_snapshot(
             # that escape dest_dir, and device files -- this archive comes
             # from GitHub, but it's still untrusted input being extracted to
             # disk, so it's extracted the way any downloaded archive should be.
-            archive.extractall(dest_dir, filter="data")
+            root = Path(dest_dir).resolve()
+            members = archive.getmembers()
+
+            for member in members:
+                member_path = (root / member.name).resolve()
+                try:
+                    member_path.relative_to(root)
+                except ValueError:
+                    archive_path.unlink(missing_ok=True)
+                    return None
+
+                if member.name.startswith("/") or member.name.startswith("\\"):
+                    archive_path.unlink(missing_ok=True)
+                    return None
+                if member.ischr() or member.isblk() or member.isfifo():
+                    archive_path.unlink(missing_ok=True)
+                    return None
+
+                if member.issym() or member.islnk():
+                    link_target = (
+                        (member_path.parent / member.linkname).resolve()
+                        if member.issym()
+                        else (root / member.linkname).resolve()
+                    )
+                    try:
+                        link_target.relative_to(root)
+                    except ValueError:
+                        archive_path.unlink(missing_ok=True)
+                        return None
+
+            try:
+                archive.extractall(dest_dir, filter="data")
+            except TypeError:
+                # Python 3.10 and older do not support TarFile.extractall(filter=...).
+                # The member validation above provides the same safety guarantees.
+                archive.extractall(dest_dir)
 
         archive_path.unlink(missing_ok=True)
 

@@ -20,6 +20,7 @@ from sqlalchemy import and_, or_, select, update
 from app.db.base import SessionLocal, init_db
 from app.db.models import JobRecord, utcnow
 from app.observability.telemetry import current_traceparent, traced_span
+from app.security.guards import safe_error
 
 logger = logging.getLogger("autoheal.queue")
 JobHandler = Callable[[dict[str, Any]], Awaitable[None]]
@@ -36,7 +37,8 @@ class LocalJobQueue:
 
     def __init__(self, *, max_size: int = 1000, worker_count: int = 2,
                  max_attempts: int = 3, retry_delay_seconds: float = 0.1,
-                 poll_interval_seconds: float = 0.25) -> None:
+                 poll_interval_seconds: float = 0.25,
+                 claim_timeout_seconds: float = 300.0) -> None:
         if max_size < 1 or worker_count < 1 or max_attempts < 1:
             raise ValueError("queue size, worker count and max attempts must be positive")
         self.max_size = max_size
@@ -44,6 +46,7 @@ class LocalJobQueue:
         self.max_attempts = max_attempts
         self.retry_delay_seconds = retry_delay_seconds
         self.poll_interval_seconds = max(0.05, poll_interval_seconds)
+        self.claim_timeout_seconds = max(30.0, claim_timeout_seconds)
         self._queue: asyncio.Queue[QueueJob] = asyncio.Queue(maxsize=max_size)
         self._workers: list[asyncio.Task[None]] = []
         self._started = False
@@ -234,7 +237,7 @@ class LocalJobQueue:
             row = db.get(JobRecord, job_id)
             if row is None:
                 return
-            row.last_error = str(exc)[:4000]
+            row.last_error = safe_error(exc, 4000)
             if row.attempts >= row.max_attempts:
                 row.status = "DEAD_LETTER"
                 row.failed_at = utcnow()
@@ -273,6 +276,19 @@ class LocalJobQueue:
     async def _discover_durable_jobs(self) -> None:
         now = utcnow()
         with SessionLocal() as db:
+            stale_before = now - timedelta(seconds=self.claim_timeout_seconds)
+            stale_running = db.scalars(
+                select(JobRecord).where(
+                    JobRecord.status == "RUNNING",
+                    or_(JobRecord.started_at.is_(None), JobRecord.started_at <= stale_before),
+                )
+            ).all()
+            for row in stale_running:
+                row.status = "QUEUED"
+                row.started_at = None
+                row.available_at = now
+            if stale_running:
+                db.commit()
             rows = db.scalars(
                 select(JobRecord)
                 .where(
@@ -307,7 +323,8 @@ class LocalJobQueue:
         return {
             "job_id": row.id, "provider": row.provider, "event_key": row.event_key,
             "status": row.status, "attempts": row.attempts, "max_attempts": row.max_attempts,
-            "last_error": row.last_error, "created_at": row.created_at,
+            "last_error": safe_error(row.last_error, 4000) if row.last_error else None,
+            "created_at": row.created_at,
             "started_at": row.started_at, "completed_at": row.completed_at,
             "failed_at": row.failed_at,
         }

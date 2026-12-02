@@ -20,6 +20,8 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from app.security.guards import redact_secrets, safe_error
+
 if TYPE_CHECKING:
     from app.providers.base import SourceProvider
 
@@ -89,6 +91,9 @@ class AgentContext:
     engine: str = "deterministic"
     timeline: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    change_impact: dict[str, Any] = field(default_factory=dict)
+    patch_review: dict[str, Any] = field(default_factory=dict)
+    evidence_graph: dict[str, Any] = field(default_factory=dict)
 
     def note(self, agent: str, status: str, summary: str, duration_ms: float = 0.0) -> None:
         self.timeline.append(
@@ -115,7 +120,7 @@ class AgentContext:
         }
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        return redact_secrets({
             "run_id": self.run_id,
             "repository": self.repository,
             "commit_sha": self.commit_sha,
@@ -129,7 +134,10 @@ class AgentContext:
             "validation": self.validation,
             "timeline": self.timeline,
             "errors": self.errors,
-        }
+            "change_impact": self.change_impact,
+            "patch_review": self.patch_review,
+            "evidence_graph": self.evidence_graph,
+        })
 
 
 class Agent:
@@ -148,11 +156,12 @@ class Agent:
                 (time.perf_counter() - started) * 1000,
             )
         except Exception as exc:  # one agent failing must not lose the run
-            ctx.errors.append(f"{self.name}: {exc}")
+            safe_message = safe_error(f"{self.name}: {exc}")
+            ctx.errors.append(safe_message)
             ctx.note(
                 self.name,
                 "error",
-                str(exc)[:400],
+                safe_message[:400],
                 (time.perf_counter() - started) * 1000,
             )
         return ctx

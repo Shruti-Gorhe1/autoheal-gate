@@ -66,7 +66,10 @@ class GateCheckRequest(BaseModel):
 
     policy_overrides: dict[str, Any] = Field(
         default_factory=dict,
-        description="Per-request policy overrides merged over the repository policy.",
+        description=(
+            "Deprecated and ignored for privileged API/webhook gate decisions. "
+            "Use repository policy configuration instead."
+        ),
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -134,6 +137,9 @@ class GateCheckResponse(BaseModel):
 
     rules: list[RuleResult] = Field(default_factory=list)
     timeline: list[TimelineEntry] = Field(default_factory=list)
+    change_impact: dict[str, Any] = Field(default_factory=dict)
+    patch_review: dict[str, Any] = Field(default_factory=dict)
+    evidence_graph: dict[str, Any] = Field(default_factory=dict)
 
     engine: str = "deterministic"
     policy_name: str = "default"

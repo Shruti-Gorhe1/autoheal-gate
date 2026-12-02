@@ -105,6 +105,161 @@ export function Dashboard({ navigate }) {
 }
 
 // =========================================================================
+// Runs
+// =========================================================================
+
+export function Runs({ navigate }) {
+  const [runs, setRuns] = useState(null);
+  const [verdict, setVerdict] = useState('');
+  const [search, setSearch] = useState('');
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api.listRuns({ limit: 100, ...(verdict ? { verdict } : {}) });
+      setRuns(result.body);
+      setError(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, [verdict]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const filtered = (runs || []).filter((run) => {
+    const needle = search.trim().toLowerCase();
+    return !needle || [
+      run.repository,
+      run.commit_sha,
+      run.run_id,
+      run.reason,
+    ].some((value) => String(value || '').toLowerCase().includes(needle));
+  });
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Gate runs</h1>
+          <div className="page-subtitle">Search, filter, and investigate pipeline decisions.</div>
+        </div>
+      </div>
+      <div className="toolbar panel-pad filter-bar">
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search repository, SHA, run ID..."
+          aria-label="Search gate runs"
+        />
+        <select value={verdict} onChange={(e) => setVerdict(e.target.value)} aria-label="Filter by verdict">
+          <option value="">All verdicts</option>
+          <option value="PASS">PASS</option>
+          <option value="HOLD">HOLD</option>
+          <option value="BLOCK">BLOCK</option>
+          <option value="PENDING">PENDING</option>
+        </select>
+        <button className="btn" onClick={load}><RefreshCw size={14} /> Refresh</button>
+      </div>
+      {error ? <div className="panel panel-pad" style={{ marginTop: 16 }}>{error}</div> : null}
+      <div className="panel" style={{ marginTop: 16 }}>
+        {runs === null ? (
+          <div className="empty">Loading…</div>
+        ) : filtered.length === 0 ? (
+          <div className="empty">No gate runs match the current filters.</div>
+        ) : filtered.map((run) => (
+          <a
+            className="run-row"
+            key={run.run_id}
+            href={`#/runs/${run.run_id}`}
+            onClick={(e) => {
+              e.preventDefault();
+              navigate(`/runs/${run.run_id}`);
+            }}
+          >
+            <VerdictDot verdict={run.verdict} />
+            <div>
+              <div className="run-repo">{run.repository}</div>
+              <div className="run-meta">{shortSha(run.commit_sha)} · {run.branch || 'no branch'} · {run.run_id}</div>
+            </div>
+            <div className="run-reason">{run.reason}</div>
+            <div className="run-risk">risk {run.risk_score}</div>
+            <div className="run-time">{relativeTime(run.created_at)}</div>
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// =========================================================================
+// Approvals
+// =========================================================================
+
+export function Approvals({ navigate }) {
+  const [runs, setRuns] = useState(null);
+  const [error, setError] = useState(null);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await api.listRuns({ limit: 100, verdict: 'HOLD' });
+      setRuns(result.body);
+      setError(null);
+    } catch (err) {
+      setError(err.message);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Approval queue</h1>
+          <div className="page-subtitle">Validated remediations awaiting authorized human review.</div>
+        </div>
+        <button className="btn" onClick={load}><RefreshCw size={14} /> Refresh</button>
+      </div>
+      {error ? <div className="panel panel-pad">{error}</div> : null}
+      <div className="panel" style={{ marginTop: 16 }}>
+        {runs === null ? (
+          <div className="empty">Loading…</div>
+        ) : runs.length === 0 ? (
+          <div className="empty">
+            <div className="empty-title">Approval queue is clear</div>
+            No held runs require review.
+          </div>
+        ) : runs.map((run) => (
+          <a
+            className="run-row"
+            key={run.run_id}
+            href={`#/runs/${run.run_id}`}
+            onClick={(e) => {
+              e.preventDefault();
+              navigate(`/runs/${run.run_id}`);
+            }}
+          >
+            <VerdictDot verdict="HOLD" />
+            <div>
+              <div className="run-repo">{run.repository}</div>
+              <div className="run-meta">{shortSha(run.commit_sha)} · {run.branch || 'no branch'}</div>
+            </div>
+            <div className="run-reason">{run.reason}</div>
+            <div className="run-risk">risk {run.risk_score}</div>
+            <button className="btn btn-sm btn-primary" type="button">Review</button>
+          </a>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// =========================================================================
 // Run detail
 // =========================================================================
 
@@ -115,6 +270,7 @@ export function RunDetail({ runId, navigate }) {
   const [openPr, setOpenPr] = useState(false);
   const [busy, setBusy] = useState(false);
   const [prResult, setPrResult] = useState(null);
+  const [detailTab, setDetailTab] = useState('evidence');
 
   const load = useCallback(async () => {
     try {
@@ -175,6 +331,99 @@ export function RunDetail({ runId, navigate }) {
         <div className="section-label">Agent pipeline ({run.engine || 'deterministic'})</div>
         <AgentTrack timeline={artifacts.timeline} />
       </div>
+
+      <div className="detail-tabs" style={{ marginTop: 16 }}>
+        {[
+          ['evidence', 'Evidence'],
+          ['impact', 'Impact & review'],
+          ['validation', 'Validation'],
+          ['policy', 'Policy'],
+        ].map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            className={`detail-tab ${detailTab === key ? 'active' : ''}`}
+            onClick={() => setDetailTab(key)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {detailTab === 'evidence' ? (
+        <>
+          {run.root_cause ? (
+            <div className="panel panel-pad" style={{ marginTop: 10 }}>
+              <div className="section-label">Root cause</div>
+              <div>{run.root_cause}</div>
+            </div>
+          ) : null}
+          {run.evidence_graph?.nodes ? (
+            <div className="panel panel-pad" style={{ marginTop: 10 }}>
+              <div className="section-label">Evidence graph</div>
+              <div className="evidence-grid">
+                {run.evidence_graph.nodes.map((node) => (
+                  <div className="evidence-node" key={node.id}>
+                    <span className="evidence-type">{node.type}</span>
+                    <strong>{node.id}</strong>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : null}
+
+      {detailTab === 'impact' ? (
+        <div className="panel panel-pad" style={{ marginTop: 10 }}>
+          <div className="section-label">Change impact and patch review</div>
+          <div className="impact-grid">
+            <div>
+              <span className="stat-label">Impact</span>
+              <strong>{run.change_impact?.risk || 'unavailable'}</strong>
+            </div>
+            <div>
+              <span className="stat-label">Changed files</span>
+              <strong>{run.change_impact?.changed_files?.length ?? '—'}</strong>
+            </div>
+            <div>
+              <span className="stat-label">Patch review</span>
+              <strong>{run.patch_review?.approved ? 'Approved' : 'Rejected'}</strong>
+            </div>
+          </div>
+          {run.patch_review?.issues?.length ? (
+            <ul className="issue-list">
+              {run.patch_review.issues.map((issue) => <li key={issue}>{issue}</li>)}
+            </ul>
+          ) : (
+            <div className="field-hint" style={{ marginTop: 10 }}>
+              {run.patch_review?.summary || 'No patch-review findings.'}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {detailTab === 'validation' ? (
+        <div className="panel panel-pad" style={{ marginTop: 10 }}>
+          <div className="section-label">Validation result</div>
+          <div className="validation-grid">
+            <div><span>Attempted</span><strong>{artifacts.validation?.attempted ? 'Yes' : 'No'}</strong></div>
+            <div><span>Patch applied</span><strong>{run.patch_applied ? 'Yes' : 'No'}</strong></div>
+            <div><span>Tests passed</span><strong>{run.tests_passed ? 'Yes' : 'No'}</strong></div>
+            <div><span>Source</span><strong>{artifacts.validation?.source || 'local'}</strong></div>
+          </div>
+          {artifacts.validation?.reason ? (
+            <div className="field-hint" style={{ marginTop: 12 }}>{artifacts.validation.reason}</div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {detailTab === 'policy' ? (
+        <div className="panel panel-pad" style={{ marginTop: 10 }}>
+          <div className="section-label">Policy rules</div>
+          <RuleLedger rules={(run.policy_evaluation || {}).rules} />
+        </div>
+      ) : null}
 
       {run.root_cause ? (
         <div className="panel panel-pad" style={{ marginTop: 16 }}>

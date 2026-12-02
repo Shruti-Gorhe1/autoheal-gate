@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -147,6 +148,10 @@ class Settings(BaseSettings):
     workspace_root: str = str(BACKEND_DIR / "workspaces")
     default_test_command: str = "python -m pytest -q"
     test_timeout_seconds: int = 300
+    validation_mode: str = "host"
+    validation_container_image: str = "python:3.12-slim"
+    validation_container_memory: str = "1g"
+    validation_container_cpus: str = "1"
     # Local repo used by the built-in demo scenario.
     sample_repo_path: str = str(PROJECT_ROOT / "sample-repo")
 
@@ -202,7 +207,16 @@ class Settings(BaseSettings):
 
     @property
     def cognito_configured(self) -> bool:
-        return bool(self.cognito_domain and self.cognito_client_id)
+        domain = (self.cognito_domain or "").strip().rstrip("/")
+        if not domain:
+            return False
+        parsed = urlparse(domain)
+        return (
+            parsed.scheme == "https"
+            and bool(parsed.netloc)
+            and bool(self.cognito_client_id)
+            and bool(self.cognito_client_secret)
+        )
 
     @property
     def is_sqlite(self) -> bool:

@@ -30,6 +30,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "allow_auto_remediation": True,
     "require_validated_fix": True,
     "require_human_approval": True,
+    "allow_autonomous_patches": True,
+    "autonomous_repositories": ["*"],
     # Risk
     "max_risk_score": 40,
     "min_root_cause_confidence": 0.6,

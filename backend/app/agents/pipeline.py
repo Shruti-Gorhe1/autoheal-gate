@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import fnmatch
 from typing import Any
 
 from app.agents import analyzers
@@ -120,6 +121,17 @@ class RootCauseAgent(Agent):
             baseline = analyzers.analyze_root_cause(
                 ctx.logs, ctx.diff, ctx.triage, ctx.repo_path
             )
+            source_evidence = ctx.metadata.get("source_evidence", {})
+            cicd_evidence = ctx.metadata.get("cicd_evidence", {})
+            baseline["remote_evidence"] = {
+                "source_provider": source_evidence.get("provider"),
+                "diff_source": source_evidence.get("diff_source"),
+                "cicd_provider": cicd_evidence.get("provider"),
+                "log_source": cicd_evidence.get("log_source"),
+                "source_file_available": bool(ctx.repo_path) or bool(
+                    source_evidence.get("capabilities", {}).get("get_file")
+                ),
+            }
 
             if self.llm_engine is None:
                 ctx.root_cause = baseline
@@ -154,11 +166,29 @@ def _reconcile_root_cause(
         model_confidence = 0.0
     merged["confidence"] = round(min(model_confidence, baseline.get("confidence", 0.0)), 2)
 
-    # Extra suspected files are allowed; the deterministic ones stay first.
+    # Extra files are hypotheses, never authority. Only repository-shaped
+    # paths are kept, test paths stay excluded, and absolute/secret-adjacent
+    # paths never enter the fix context.
+    from app.gate.policy import is_test_path, normalize_path
+
+    def safe_hypothesis(value: str) -> str | None:
+        path = normalize_path(value)
+        if (
+            not path
+            or path.startswith("../")
+            or path.startswith("/")
+            or "\\" in value
+            or is_test_path(path)
+        ):
+            return None
+        return path
+
     extra = [
-        str(f)
+        safe
         for f in (enriched.get("likely_files") or [])
-        if isinstance(f, str) and f not in baseline.get("likely_files", [])
+        if isinstance(f, str)
+        for safe in [safe_hypothesis(f)]
+        if safe is not None and safe not in baseline.get("likely_files", [])
     ]
     merged["likely_files"] = list(baseline.get("likely_files", [])) + extra[:3]
     merged["llm_raw"] = enriched
@@ -236,8 +266,74 @@ class FixAgent(Agent):
                     ctx.fix = candidate
                 return
 
+            patch = str(proposed.get("patch", ""))
+            from app.gate.policy import (
+                changed_files_in_patch,
+                changed_line_count,
+                is_test_path,
+                is_valid_unified_diff,
+                normalize_path,
+                patch_contains_secret,
+            )
+
+            if not is_valid_unified_diff(patch):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model produced an invalid unified diff.",
+                    "method": "llm-rejected",
+                }
+                return
+
+            changed_files = changed_files_in_patch(patch)
+            protected = ctx.policy.get("protected_paths", [])
+            if patch_contains_secret(patch):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model proposed a patch containing secret-like content.",
+                    "method": "llm-rejected",
+                }
+                return
+            if any(
+                fnmatch.fnmatch(normalize_path(path), pattern)
+                or (
+                    pattern.endswith("/**")
+                    and normalize_path(path).startswith(pattern[:-3] + "/")
+                )
+                for path in changed_files
+                for pattern in protected
+            ):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model proposed modifying a protected path.",
+                    "method": "llm-rejected",
+                }
+                return
+            if any(is_test_path(path) for path in changed_files) and ctx.policy.get(
+                "forbid_test_modification", True
+            ):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model proposed modifying test files.",
+                    "method": "llm-rejected",
+                }
+                return
+            if len(changed_files) > int(ctx.policy.get("max_changed_files", 3)):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model proposed too many changed files.",
+                    "method": "llm-rejected",
+                }
+                return
+            if changed_line_count(patch) > int(ctx.policy.get("max_changed_lines", 60)):
+                ctx.fix = {
+                    **candidate,
+                    "proposal": "The model proposed too many changed lines.",
+                    "method": "llm-rejected",
+                }
+                return
+
             ctx.fix = {
-                "patch": str(proposed.get("patch", "")),
+                "patch": patch,
                 "proposal": str(proposed.get("proposal", ""))[:2000],
                 "validation_plan": str(proposed.get("validation_plan", ""))[:1000],
                 "confidence": 0.6,
@@ -255,7 +351,150 @@ class FixAgent(Agent):
 
 
 # ===========================================================================
-# 5. Validation
+# 5. Change impact
+# ===========================================================================
+
+
+class ChangeImpactAgent(Agent):
+    """Assess blast radius before a candidate patch is validated."""
+
+    name = "change_impact"
+
+    def run(self, ctx: AgentContext) -> None:
+        if ctx.ci_passed:
+            ctx.change_impact = {
+                "changed_files": [],
+                "changed_lines": 0,
+                "risk": "none",
+                "summary": "No change was proposed because CI passed.",
+            }
+            return
+
+        from app.gate.policy import (
+            changed_files_in_patch,
+            changed_line_count,
+            is_test_path,
+            _matches_any,
+        )
+
+        patch = ctx.fix.get("patch", "")
+        files = changed_files_in_patch(patch)
+        lines = changed_line_count(patch)
+        protected = [
+            path
+            for path in files
+            if _matches_any(path, ctx.policy.get("protected_paths", []))
+        ]
+        tests = [path for path in files if is_test_path(path)]
+
+        risk = "low"
+        if protected:
+            risk = "critical"
+        elif len(files) > 1 or lines > 30:
+            risk = "high"
+        elif tests:
+            risk = "high"
+        elif len(files) == 1:
+            risk = "medium"
+
+        ctx.change_impact = {
+            "changed_files": files,
+            "changed_lines": lines,
+            "protected_files": protected,
+            "test_files": tests,
+            "risk": risk,
+            "summary": (
+                f"{risk} impact: {len(files)} file(s), {lines} changed line(s)."
+            ),
+        }
+
+    def summary(self, ctx: AgentContext) -> str:
+        return str(ctx.change_impact.get("summary", "Impact assessed."))
+
+
+# ===========================================================================
+# 6. Patch review
+# ===========================================================================
+
+
+class PatchReviewAgent(Agent):
+    """Perform deterministic pre-validation review of a candidate patch."""
+
+    name = "patch_review"
+
+    def run(self, ctx: AgentContext) -> None:
+        if ctx.ci_passed:
+            ctx.patch_review = {
+                "approved": True,
+                "reviewed": False,
+                "issues": [],
+                "summary": "No patch required.",
+            }
+            return
+
+        from app.gate.policy import (
+            changed_files_in_patch,
+            changed_line_count,
+            is_test_path,
+            is_valid_unified_diff,
+            patch_contains_secret,
+            _matches_any,
+        )
+
+        patch = ctx.fix.get("patch", "")
+        issues: list[str] = []
+        if not patch:
+            ctx.patch_review = {
+                "approved": False,
+                "reviewed": True,
+                "issues": ["No candidate patch is available."],
+                "summary": "Patch review rejected the run: no patch exists.",
+            }
+            return
+        if not is_valid_unified_diff(patch):
+            issues.append("Patch is not a valid unified diff.")
+
+        files = changed_files_in_patch(patch)
+        if patch_contains_secret(patch):
+            issues.append("Patch contains secret-like content.")
+        if ctx.policy.get("forbid_test_modification", True) and any(
+            is_test_path(path) for path in files
+        ):
+            issues.append("Patch modifies a test file.")
+        if any(
+            _matches_any(path, ctx.policy.get("protected_paths", []))
+            for path in files
+        ):
+            issues.append("Patch modifies a protected path.")
+        if len(files) > int(ctx.policy.get("max_changed_files", 3)):
+            issues.append("Patch exceeds the maximum changed-file count.")
+        if changed_line_count(patch) > int(ctx.policy.get("max_changed_lines", 60)):
+            issues.append("Patch exceeds the maximum changed-line count.")
+
+        if issues:
+            ctx.patch_review = {
+                "approved": False,
+                "reviewed": True,
+                "issues": issues,
+                "summary": "Patch review rejected the candidate patch.",
+            }
+            ctx.fix["patch"] = ""
+            ctx.fix["proposal"] = "The patch was rejected by deterministic patch review."
+            ctx.fix["method"] = "patch-review-rejected"
+        else:
+            ctx.patch_review = {
+                "approved": True,
+                "reviewed": True,
+                "issues": [],
+                "summary": "Patch review approved the candidate patch for isolated validation.",
+            }
+
+    def summary(self, ctx: AgentContext) -> str:
+        return str(ctx.patch_review.get("summary", "Patch reviewed."))
+
+
+# ===========================================================================
+# 7. Validation
 # ===========================================================================
 
 
@@ -366,6 +605,8 @@ def run_pipeline(ctx: AgentContext) -> AgentContext:
         RetrievalAgent(),
         RootCauseAgent(engine),
         FixAgent(engine),
+        ChangeImpactAgent(),
+        PatchReviewAgent(),
         ValidationAgent(),
     ]
 
@@ -375,5 +616,31 @@ def run_pipeline(ctx: AgentContext) -> AgentContext:
     ):
         for agent in agents:
             agent.execute(ctx)
+
+    nodes: list[dict[str, Any]] = [
+        {"id": "ci", "type": "ci_result", "ci_passed": ctx.ci_passed},
+        {"id": "triage", "type": "triage", "data": ctx.triage},
+        {"id": "retrieval", "type": "knowledge", "data": ctx.knowledge},
+        {"id": "root_cause", "type": "hypothesis", "data": ctx.root_cause},
+        {"id": "fix", "type": "patch", "data": ctx.fix},
+        {"id": "change_impact", "type": "impact", "data": ctx.change_impact},
+        {"id": "patch_review", "type": "review", "data": ctx.patch_review},
+        {"id": "validation", "type": "validation", "data": ctx.validation},
+    ]
+    edges: list[dict[str, Any]] = [
+        {"source": "ci", "target": "triage", "type": "classified_by", "authority": "direct"},
+        {"source": "triage", "target": "retrieval", "type": "retrieval_query", "authority": "supporting"},
+        {"source": "triage", "target": "root_cause", "type": "supports", "authority": "direct"},
+        {"source": "retrieval", "target": "root_cause", "type": "provides_context", "authority": "supporting"},
+        {"source": "root_cause", "target": "fix", "type": "generated_from", "authority": "direct"},
+        {"source": "fix", "target": "change_impact", "type": "assessed_by", "authority": "direct"},
+        {"source": "change_impact", "target": "patch_review", "type": "reviewed_by", "authority": "direct"},
+        {"source": "patch_review", "target": "validation", "type": "validated_by", "authority": "direct"},
+    ]
+    ctx.evidence_graph = {
+        "run_id": ctx.run_id,
+        "nodes": nodes,
+        "edges": edges,
+    }
 
     return ctx

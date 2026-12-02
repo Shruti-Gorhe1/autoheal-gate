@@ -35,6 +35,21 @@ logger = logging.getLogger("autoheal.gate.api")
 router = APIRouter(prefix="/api/gate", tags=["CI/CD Gate"])
 
 
+def _can_manage_repository(principal: Principal, repo: Repository) -> bool:
+    return bool(principal.user.is_admin or repo.owner_user_id == principal.user.id)
+
+
+def principal_is_authorized_for_run(
+    principal: Principal, run: GateRun, db: Session
+) -> bool:
+    if principal.user.is_admin:
+        return True
+    repo = db.get(Repository, run.repository_id) if run.repository_id else None
+    if repo is not None:
+        return repo.owner_user_id == principal.user.id
+    return run.triggered_by_user_id == principal.user.id
+
+
 # ===========================================================================
 # The gate itself
 # ===========================================================================
@@ -61,6 +76,13 @@ async def check(
     A non-PASS verdict also sets HTTP 409 so a shell caller can branch on the
     status code alone, without parsing the body.
     """
+    repository = service.resolve_repository(db, request.repository)
+    if repository is not None and not _can_manage_repository(principal, repository):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to run the gate for this repository.",
+        )
+
     result = await service.run_gate(
         db,
         request,
@@ -112,12 +134,14 @@ def list_runs(
 @router.get("/runs/{run_id}", summary="Full detail of one gate run")
 def get_run(
     run_id: str,
-    _: Principal = Depends(require_principal),
+    principal: Principal = Depends(require_principal),
     db: Session = Depends(get_db),
 ):
     run = db.get(GateRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Gate run not found.")
+    if not principal_is_authorized_for_run(principal, run, db):
+        raise HTTPException(status_code=403, detail="Not authorized to view this gate run.")
 
     return {
         "run_id": run.id,
@@ -138,6 +162,9 @@ def get_run(
         "patch_applied": run.patch_applied,
         "tests_passed": run.tests_passed,
         "engine": run.engine,
+        "change_impact": (run.artifacts or {}).get("change_impact", {}),
+        "patch_review": (run.artifacts or {}).get("patch_review", {}),
+        "evidence_graph": (run.artifacts or {}).get("evidence_graph", {}),
         "trace_id": run.trace_id,
         "policy": run.policy_snapshot,
         "policy_evaluation": run.policy_evaluation,
@@ -178,6 +205,26 @@ async def decide(
     run = db.get(GateRun, run_id)
     if run is None:
         raise HTTPException(status_code=404, detail="Gate run not found.")
+    if not principal.user.is_admin and not principal_is_authorized_for_run(
+        principal, run, db
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to decide this gate run.",
+        )
+    if (
+        settings.app_env.lower() not in {"local", "test", "development"}
+        and run.triggered_by_user_id == principal.user.id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="The user who triggered a run cannot approve or reject it.",
+        )
+    if any(a.user_id == principal.user.id for a in run.approvals):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This run has already been decided by your account.",
+        )
 
     if run.verdict == "BLOCK":
         raise HTTPException(
@@ -328,6 +375,11 @@ def update_repository(
     repo = db.get(Repository, repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found.")
+    if not _can_manage_repository(principal, repo):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You are not authorized to update this repository.",
+        )
 
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(repo, field, value)

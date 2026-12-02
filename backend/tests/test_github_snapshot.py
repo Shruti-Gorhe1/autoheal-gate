@@ -93,3 +93,56 @@ def test_a_tarball_with_no_single_top_level_directory_is_rejected(monkeypatch, t
 
     monkeypatch.setattr(httpx, "get", lambda *a, **k: _response(200, buffer.getvalue()))
     assert download_repository_snapshot("gho_test", "acme/x", "deadbeef", str(tmp_path)) is None
+
+
+def _unsafe_tarball(members: list[tarfile.TarInfo]) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for member in members:
+            data = b"unsafe"
+            if member.islnk() or member.issym():
+                tar.addfile(member)
+            else:
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "../outside.txt",
+        "/absolute.txt",
+    ],
+)
+def test_tarballs_reject_paths_outside_the_top_level(monkeypatch, tmp_path, name):
+    member = tarfile.TarInfo(name=name)
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *a, **k: _response(200, _unsafe_tarball([member]))
+    )
+    assert download_repository_snapshot("gho_test", "acme/x", "deadbeef", str(tmp_path)) is None
+
+
+def test_tarballs_reject_escaping_symlinks(monkeypatch, tmp_path):
+    member = tarfile.TarInfo(name="repo/link")
+    member.type = tarfile.SYMTYPE
+    member.linkname = "../../outside"
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *a, **k: _response(200, _unsafe_tarball([member]))
+    )
+    assert download_repository_snapshot("gho_test", "acme/x", "deadbeef", str(tmp_path)) is None
+
+
+def test_tarballs_reject_special_files(monkeypatch, tmp_path):
+    member = tarfile.TarInfo(name="repo/device")
+    member.type = tarfile.CHRTYPE
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *a, **k: _response(200, _unsafe_tarball([member]))
+    )
+    assert download_repository_snapshot("gho_test", "acme/x", "deadbeef", str(tmp_path)) is None

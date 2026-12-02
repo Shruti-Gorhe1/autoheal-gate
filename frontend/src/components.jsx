@@ -43,6 +43,8 @@ const STAGE_LABELS = {
   retrieval: 'Knowledge',
   root_cause: 'Root cause',
   fix: 'Fix',
+  change_impact: 'Impact',
+  patch_review: 'Patch review',
   validation: 'Validation',
 };
 

@@ -8,6 +8,8 @@ and it is also the ground truth the LLM engine is checked against.
 from __future__ import annotations
 
 import re
+import json
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
@@ -44,6 +46,107 @@ _FILE_LINE = re.compile(r"([\w./\\\-]+\.(?:py|js|ts|tsx|jsx|go|java|rb)):(\d+)")
 def classify(logs: str) -> dict[str, Any]:
     """Assign a failure category with a confidence and the matched signal."""
     text = logs or ""
+
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            report = json.loads(stripped)
+            failures = report.get("failures") or report.get("failed_tests") or []
+
+            # Jest/Playwright-style JSON: testResults entries contain
+            # assertionResults whose status is failed.
+            if not failures:
+                for suite in report.get("testResults") or []:
+                    if not isinstance(suite, dict):
+                        continue
+                    suite_name = suite.get("name") or suite.get("file")
+                    for test in suite.get("assertionResults") or []:
+                        if isinstance(test, dict) and test.get("status") == "failed":
+                            name = test.get("title") or test.get("name")
+                            failures.append(
+                                f"{suite_name}::{name}" if suite_name and name else str(name or suite_name or "unknown")
+                            )
+
+            # SARIF: normalize failed rules/results into security/build evidence.
+            sarif_results = []
+            for run in report.get("runs") or []:
+                if not isinstance(run, dict):
+                    continue
+                sarif_results.extend(
+                    result for result in (run.get("results") or [])
+                    if isinstance(result, dict)
+                )
+            if sarif_results:
+                failed_rules = []
+                for result in sarif_results:
+                    rule_id = result.get("ruleId") or "security-finding"
+                    level = str(result.get("level") or "warning").lower()
+                    if level in {"error", "warning"}:
+                        failed_rules.append(rule_id)
+                if failed_rules:
+                    unique_rules = list(dict.fromkeys(failed_rules))
+                    return {
+                        "category": "security_finding",
+                        "confidence": 0.95,
+                        "signal": "SARIF structured report",
+                        "all_matches": ["security_finding"],
+                        "failed_tests": [],
+                        "exit_code": _exit_code(text),
+                        "structured": True,
+                        "sarif_rules": unique_rules,
+                    }
+
+            if isinstance(failures, list) and failures:
+                names = [
+                    str(item.get("name") or item.get("test") or item)
+                    for item in failures
+                    if isinstance(item, (dict, str))
+                ]
+                return {
+                    "category": "assertion_failure",
+                    "confidence": 0.9,
+                    "signal": "structured test report",
+                    "all_matches": ["assertion_failure"],
+                    "failed_tests": names,
+                    "exit_code": _exit_code(text),
+                    "structured": True,
+                }
+        except (json.JSONDecodeError, AttributeError):
+            pass
+
+    if stripped.startswith("<"):
+        try:
+            root = ET.fromstring(stripped)
+            failed_cases: list[str] = []
+            for case in root.iter():
+                if case.tag.rsplit("}", 1)[-1].lower() != "testcase":
+                    continue
+                name = case.get("name")
+                classname = case.get("classname")
+                failure = next(
+                    (
+                        child for child in list(case)
+                        if child.tag.rsplit("}", 1)[-1].lower() in {"failure", "error"}
+                    ),
+                    None,
+                )
+                if failure is not None:
+                    failed_cases.append(
+                        f"{classname}::{name}" if classname and name else str(name or classname or "unknown")
+                    )
+            if failed_cases:
+                return {
+                    "category": "assertion_failure",
+                    "confidence": 0.95,
+                    "signal": "JUnit/xUnit structured report",
+                    "all_matches": ["assertion_failure"],
+                    "failed_tests": failed_cases,
+                    "exit_code": _exit_code(text),
+                    "structured": True,
+                }
+        except ET.ParseError:
+            pass
+
     matches: list[dict[str, Any]] = []
 
     for category, pattern, confidence in _PATTERNS:
@@ -211,6 +314,10 @@ def analyze_root_cause(
 
     summary: str
     confidence = float(triage.get("confidence", 0.3))
+    hypotheses: list[dict[str, Any]] = []
+
+    if triage.get("structured"):
+        confidence = max(confidence, 0.9)
 
     if category == "assertion_failure":
         cmp_match = _ASSERT_CMP.search(logs or "")
@@ -284,6 +391,17 @@ def analyze_root_cause(
         "evidence": evidence,
         "failed_tests": tests,
         "likely_files": implicated or files,
+        "hypotheses": [
+            {
+                "summary": summary,
+                "confidence": round(confidence, 2),
+                "authority": "deterministic",
+                "evidence": evidence,
+            }
+        ],
+        "evidence_source": (
+            "structured-report" if triage.get("structured") else "raw-ci-log"
+        ),
         "method": "deterministic-log-analysis",
     }
 

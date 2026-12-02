@@ -47,6 +47,22 @@ def new_oauth_state() -> str:
     return secrets.token_urlsafe(32)
 
 
+def csrf_token(session_id: str) -> str:
+    """Derive a CSRF token that is bound to an opaque browser session id."""
+    digest = hmac.new(
+        settings.secret_key.encode("utf-8"),
+        b"autoheal-csrf:" + session_id.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest
+
+
+def verify_csrf_token(session_id: str | None, token: str | None) -> bool:
+    if not session_id or not token:
+        return False
+    return hmac.compare_digest(csrf_token(session_id), token)
+
+
 def generate_api_key() -> tuple[str, str, str]:
     """Return ``(full_key, prefix, sha256_hash)``.
 

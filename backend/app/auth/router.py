@@ -19,6 +19,7 @@ from app.db.base import get_db
 from app.db.models import ApiKey, utcnow
 from app.security.crypto import encrypt, generate_api_key
 from app.services.github_client import GitHubClient
+from app.security.crypto import csrf_token
 
 logger = logging.getLogger("autoheal.auth")
 
@@ -153,7 +154,9 @@ _OIDC_DISPLAY_NAME = {"google": "Google", "microsoft": "Microsoft", "cognito": "
 _OIDC_ENV_HINT = {
     "google": "GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET",
     "microsoft": "MICROSOFT_CLIENT_ID and MICROSOFT_CLIENT_SECRET",
-    "cognito": "COGNITO_DOMAIN and COGNITO_CLIENT_ID",
+    "cognito": (
+        "COGNITO_DOMAIN, COGNITO_CLIENT_ID, and COGNITO_CLIENT_SECRET"
+    ),
 }
 
 
@@ -366,6 +369,13 @@ def session_probe(request: Request, db: Session = Depends(get_db)):
             "login_url": "/api/auth/github/login",
         }
     return me(principal)
+
+
+@router.get("/csrf", summary="Get a CSRF token for browser mutations")
+def get_csrf(request: Request, principal: Principal = Depends(require_session)):
+    if principal.kind != "session":
+        raise HTTPException(status_code=401, detail="A browser session is required.")
+    return {"csrf_token": csrf_token(principal.credential_id)}
 
 
 @router.post("/logout", summary="Sign out")

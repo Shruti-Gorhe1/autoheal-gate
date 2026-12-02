@@ -13,6 +13,7 @@ state, which is worse than a clean BLOCK.
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from typing import Any
@@ -77,7 +78,11 @@ async def resolve_policy(
     request: GateCheckRequest,
     source: SourceProvider | None,
 ) -> dict[str, Any]:
-    """Layer the policy: defaults < repo record < .autoheal/policy.yml < request."""
+    """Layer the policy: defaults < repo record < .autoheal/policy.yml.
+
+    Request policy overrides are deliberately not accepted for a release
+    decision. They could disable validation or protected-path rules.
+    """
     repo_policy = repository.policy if repository else {}
 
     in_repo_policy: dict[str, Any] = {}
@@ -90,9 +95,7 @@ async def resolve_policy(
         except Exception as exc:
             logger.debug("No in-repo policy for %s: %s", request.repository, exc)
 
-    return policy_engine.merge_policy(
-        repo_policy, in_repo_policy, request.policy_overrides
-    )
+    return policy_engine.merge_policy(repo_policy, in_repo_policy)
 
 
 # ===========================================================================
@@ -171,6 +174,13 @@ async def run_gate(
         resolved_policy = await resolve_policy(db, repository, request, source_provider)
         run.policy_snapshot = resolved_policy
 
+        local_like = settings.app_env.lower() in {"local", "test", "development"}
+        effective_ci_passed = (
+            request.ci_passed
+            if source != "api" or local_like
+            else False
+        )
+
         evidence_context = await context_builder.build(
             request,
             event=_request_event(request),
@@ -179,14 +189,24 @@ async def run_gate(
         )
         logs, diff = evidence_context.logs, evidence_context.diff
 
-        repo_path = request.repo_path or (repository.local_path if repository else None)
+        # Privileged execution inputs are server-controlled for API calls.
+        # A caller may not point validation at an arbitrary host path or replace
+        # the repository's configured commands.
+        repo_path = repository.local_path if repository else None
+        if (
+            request.repo_path
+            and repository
+            and repository.local_path
+            and os.path.abspath(request.repo_path) == os.path.abspath(repository.local_path)
+        ):
+            repo_path = repository.local_path
+
         test_command = (
-            request.test_command
-            or (repository.test_command if repository else None)
-            or settings.default_test_command
+            repository.test_command if repository and repository.test_command
+            else settings.default_test_command
         )
-        setup_command = request.setup_command or (
-            repository.setup_command if repository else None
+        setup_command = (
+            repository.setup_command if repository and repository.setup_command else None
         )
 
         ctx = AgentContext(
@@ -196,7 +216,7 @@ async def run_gate(
             branch=request.branch,
             pull_request_number=request.pull_request_number,
             workflow_run_id=request.workflow_run_id,
-            ci_passed=request.ci_passed,
+            ci_passed=effective_ci_passed,
             logs=logs,
             diff=diff,
             repo_path=repo_path,
@@ -209,7 +229,15 @@ async def run_gate(
             ),
             provider=source_provider,
             policy=resolved_policy,
-            metadata=request.metadata,
+            metadata={
+                **request.metadata,
+                "source_evidence": evidence_context.source,
+                "cicd_evidence": evidence_context.cicd,
+                "request_evidence": {
+                    "logs_supplied": bool(request.failure_logs),
+                    "diff_supplied": bool(request.diff),
+                },
+            },
         )
 
         ctx = run_pipeline(ctx)
@@ -240,7 +268,7 @@ async def run_gate(
             commit_sha=request.commit_sha,
             branch=request.branch,
             reason=run.reason,
-            errors=[str(exc)],
+            errors=[safe_error(exc)],
             duration_ms=run.duration_ms or 0,
         )
 
@@ -324,6 +352,9 @@ def _build_response(
         tests_passed=run.tests_passed,
         rules=[r.as_dict() for r in decision.rules],
         timeline=ctx.timeline,
+        change_impact=ctx.change_impact,
+        patch_review=ctx.patch_review,
+        evidence_graph=ctx.evidence_graph,
         engine=ctx.engine,
         policy_name=decision.policy.get("name", "default"),
         policy_mode=decision.policy.get("mode", "enforce"),
@@ -455,6 +486,8 @@ async def open_fix_pull_request(
         f"**Root cause**\n{run.root_cause or 'n/a'}\n\n"
         f"**Validation**\n{validation.get('reason', 'n/a')}\n\n"
         f"**Risk score:** {run.risk_score}/100\n"
+        f"**Change impact:** {artifacts.get('change_impact', {}).get('summary', 'n/a')}\n"
+        f"**Patch review:** {artifacts.get('patch_review', {}).get('summary', 'n/a')}\n"
         f"**Approved by:** @{actor}\n\n"
         "Review this like any other change before merging."
     )

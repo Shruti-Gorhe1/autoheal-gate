@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -154,11 +154,21 @@ def microsoft_config(settings) -> OIDCProviderConfig:
 
 def cognito_config(settings) -> OIDCProviderConfig:
     domain = (settings.cognito_domain or "").rstrip("/")
+    parsed = urlparse(domain)
+    if parsed.scheme != "https" or not parsed.netloc:
+        domain = ""
+        authorize_url = ""
+        token_url = ""
+        userinfo_url = ""
+    else:
+        authorize_url = f"{domain}/oauth2/authorize"
+        token_url = f"{domain}/oauth2/token"
+        userinfo_url = f"{domain}/oauth2/userInfo"
     return OIDCProviderConfig(
         name="AWS Cognito",
-        authorize_url=f"{domain}/oauth2/authorize",
-        token_url=f"{domain}/oauth2/token",
-        userinfo_url=f"{domain}/oauth2/userInfo",
+        authorize_url=authorize_url,
+        token_url=token_url,
+        userinfo_url=userinfo_url,
         client_id=settings.cognito_client_id,
         client_secret=settings.cognito_client_secret,
         redirect_uri=settings.cognito_callback_url,

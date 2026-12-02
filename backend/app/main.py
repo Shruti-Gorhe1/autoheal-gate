@@ -30,6 +30,7 @@ from app.integrations.google_cloud_build_webhooks import router as gcp_webhook_r
 from app.integrations.aws_webhooks import router as aws_webhook_router, process_aws_event
 from app.observability.telemetry import setup_telemetry, status as telemetry_status
 from app.services.job_queue import job_queue
+from app.security.crypto import csrf_token, verify_csrf_token
 
 logging.basicConfig(
     level=getattr(logging, settings.log_level.upper(), logging.INFO),
@@ -66,6 +67,29 @@ def seed_demo_repository() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     logger.info("Starting %s %s (%s)", settings.app_name, settings.app_version, settings.app_env)
+    production = settings.app_env.lower() not in {"local", "test", "development"}
+    if production:
+        unsafe = []
+        if settings.secret_key in {"", "dev-insecure-change-me", "change-me-before-you-deploy-anywhere"}:
+            unsafe.append("SECRET_KEY")
+        if not settings.github_webhook_secret:
+            unsafe.append("GITHUB_WEBHOOK_SECRET")
+        if not settings.azure_webhook_username or not settings.azure_webhook_password:
+            unsafe.append("AZURE_WEBHOOK_BASIC_AUTH")
+        if not settings.aws_webhook_secret:
+            unsafe.append("AWS_WEBHOOK_SECRET")
+        if not settings.gcp_webhook_secret:
+            unsafe.append("GCP_WEBHOOK_SECRET")
+        if not settings.session_cookie_secure:
+            unsafe.append("SESSION_COOKIE_SECURE=true")
+        if not settings.backend_base_url.lower().startswith("https://"):
+            unsafe.append("BACKEND_BASE_URL HTTPS")
+        if not settings.frontend_base_url.lower().startswith("https://"):
+            unsafe.append("FRONTEND_BASE_URL HTTPS")
+        if unsafe:
+            raise RuntimeError(
+                "Unsafe production configuration: " + ", ".join(unsafe)
+            )
     init_db()
     setup_telemetry()
     job_queue.max_size = settings.queue_max_size
@@ -73,6 +97,7 @@ async def lifespan(_: FastAPI):
     job_queue.max_attempts = settings.queue_max_attempts
     job_queue.retry_delay_seconds = settings.queue_retry_delay_seconds
     job_queue.poll_interval_seconds = settings.queue_poll_interval_seconds
+    job_queue.claim_timeout_seconds = settings.queue_claim_timeout_seconds
     job_queue.register_handler("github", process_workflow_run)
     job_queue.register_handler("azure", process_build_completed)
     job_queue.register_handler("gcp", process_build_notification)
@@ -116,6 +141,36 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def csrf_protection(request: Request, call_next):
+    """Require a session-bound CSRF token for mutating browser requests.
+
+    Production-facing deployments enforce this; test/local development keeps
+    existing API ergonomics while still rejecting unsafe cross-origin headers.
+    """
+    if (
+        request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and settings.app_env.lower() not in {"local", "test", "development"}
+    ):
+        session_id = request.cookies.get(settings.session_cookie_name)
+        if session_id:
+            supplied = request.headers.get("x-csrf-token")
+            if not verify_csrf_token(session_id, supplied):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "A valid CSRF token is required."},
+                )
+            origin = request.headers.get("origin")
+            if origin:
+                allowed = set(settings.cors_origin_list)
+                if origin.rstrip("/") not in allowed:
+                    return JSONResponse(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        content={"detail": "Cross-origin mutation was rejected."},
+                    )
+    return await call_next(request)
 
 
 # --------------------------------------------------------------- rate limit

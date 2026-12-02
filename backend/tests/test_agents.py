@@ -46,6 +46,63 @@ def test_exit_code_is_read_from_the_log(failing_log):
     assert analyzers.classify(failing_log)["exit_code"] == 1
 
 
+def test_junit_xml_is_normalized_by_triage():
+    report = """<testsuite><testcase classname="pkg.CalcTest" name="test_add"><failure/></testcase></testsuite>"""
+    result = analyzers.classify(report)
+    assert result["structured"] is True
+    assert result["category"] == "assertion_failure"
+    assert "pkg.CalcTest::test_add" in result["failed_tests"]
+
+
+def test_pytest_json_is_normalized_by_triage():
+    import json
+
+    report = json.dumps({"failures": [{"name": "test_add"}, {"name": "test_multiply"}]})
+    result = analyzers.classify(report)
+    assert result["structured"] is True
+    assert result["failed_tests"] == ["test_add", "test_multiply"]
+
+
+def test_sarif_json_is_normalized_as_security_finding():
+    import json
+
+    report = json.dumps({
+        "runs": [{
+            "results": [
+                {"ruleId": "secrets-detected", "level": "error"},
+                {"ruleId": "dependency-cve", "level": "warning"},
+            ]
+        }]
+    })
+    result = analyzers.classify(report)
+    assert result["category"] == "security_finding"
+    assert result["structured"] is True
+    assert "secrets-detected" in result["sarif_rules"]
+
+
+def test_evidence_graph_is_persisted_by_pipeline(failing_log, broken_repo):
+    ctx = AgentContext(
+        run_id="test-evidence",
+        repository="acme/calc",
+        commit_sha="deadbeef",
+        ci_passed=False,
+        logs=failing_log,
+        repo_path=str(broken_repo),
+        test_command="python -m pytest -q",
+    )
+    ctx = run_pipeline(ctx)
+    assert ctx.evidence_graph["run_id"] == "test-evidence"
+    assert {node["id"] for node in ctx.evidence_graph["nodes"]} >= {
+        "ci",
+        "triage",
+        "root_cause",
+        "fix",
+        "validation",
+    }
+    assert ctx.root_cause["evidence_source"] in {"raw-ci-log", "structured-report"}
+    assert ctx.root_cause["hypotheses"]
+
+
 # --------------------------------------------------------------- root cause
 
 
@@ -128,6 +185,8 @@ def test_the_pipeline_heals_a_real_failing_repository(failing_log, broken_repo):
         "retrieval",
         "root_cause",
         "fix",
+        "change_impact",
+        "patch_review",
         "validation",
     ]
 
@@ -159,6 +218,17 @@ def test_a_green_pipeline_short_circuits():
     assert ctx.fix["patch"] == ""
     assert ctx.validation["attempted"] is False
     assert ctx.evidence()["ci_passed"] is True
+    assert [entry["agent"] for entry in ctx.timeline] == [
+        "triage",
+        "retrieval",
+        "root_cause",
+        "fix",
+        "change_impact",
+        "patch_review",
+        "validation",
+    ]
+    assert ctx.change_impact["risk"] == "none"
+    assert ctx.patch_review["approved"] is True
 
 
 def test_validation_reports_honestly_when_it_cannot_run(failing_log):
@@ -173,3 +243,35 @@ def test_validation_reports_honestly_when_it_cannot_run(failing_log):
     ctx = run_pipeline(ctx)
     assert ctx.validation["tests_passed"] is False
     assert ctx.validation["attempted"] is False
+
+
+def test_patch_review_rejects_a_test_file_modification(failing_log, broken_repo):
+    ctx = AgentContext(
+        run_id="test-review",
+        repository="acme/calc",
+        commit_sha="abc123",
+        ci_passed=False,
+        logs=failing_log,
+        repo_path=str(broken_repo),
+        policy={
+            "forbid_test_modification": True,
+            "protected_paths": [".github/**"],
+            "max_changed_files": 3,
+            "max_changed_lines": 60,
+        },
+    )
+    ctx.fix = {
+        "patch": (
+            "diff --git a/tests/test_calculator.py b/tests/test_calculator.py\n"
+            "--- a/tests/test_calculator.py\n"
+            "+++ b/tests/test_calculator.py\n"
+            "@@ -1,1 +1,1 @@\n"
+            "-old\n"
+            "+new\n"
+        )
+    }
+    from app.agents.pipeline import PatchReviewAgent
+
+    PatchReviewAgent().execute(ctx)
+    assert ctx.patch_review["approved"] is False
+    assert any("test file" in issue for issue in ctx.patch_review["issues"])
