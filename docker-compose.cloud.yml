@@ -1,0 +1,85 @@
+# AutoHeal Gate -- cloud deployment stack.
+#
+# This is docker-compose.yml's cloud counterpart: same two services, but
+# configured from backend/.env.cloud (public URLs, HTTPS-only session
+# cookies) instead of backend/.env (localhost).
+#
+# This file does not terminate TLS itself -- it expects a reverse proxy,
+# load balancer, or platform ingress (nginx, Caddy, an ALB, a Cloud Run
+# front door, etc.) in front of it that handles the certificate and forwards
+# to backend:8000 and frontend:80. See README.md -> "Cloud deployment" for
+# a worked example with Caddy.
+#
+# Quick start:
+#   cp .env.cloud.example backend/.env.cloud   # then fill in every value
+#   docker compose -f docker-compose.cloud.yml up --build -d
+#
+# Optional extras, same as the local stack:
+#   docker compose -f docker-compose.cloud.yml --profile llm up -d
+#   docker compose -f docker-compose.cloud.yml --profile observability up -d
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+      args:
+        WITH_LLM: "false"
+        WITH_OBSERVABILITY: "false"
+        WITH_RAG: "false"
+    env_file:
+      - backend/.env.cloud
+    ports:
+      - "8000:8000"
+    volumes:
+      - autoheal-data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.frontend
+      args:
+        # Must match backend.BACKEND_BASE_URL in backend/.env.cloud -- this
+        # is baked into the static build, not read at container start.
+        VITE_API_BASE_URL: ${BACKEND_BASE_URL:-https://api.your-domain.com}
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # -------------------------------------------------------------- optional
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["llm"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    profiles: ["observability"]
+    ports:
+      - "6006:6006"
+    volumes:
+      - phoenix-data:/mnt/data
+    restart: unless-stopped
+
+volumes:
+  autoheal-data:
+  ollama-models:
+  phoenix-data:
